@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -88,11 +91,12 @@ func saveShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	cfg.DeleteSection(share.Name)
-	section, _ := cfg.NewSection(share.Name)
+	section := cfg.Section(share.Name)
 	section.Key("path").SetValue(share.Path)
 	if share.Comment != "" {
 		section.Key("comment").SetValue(share.Comment)
+	} else {
+		section.DeleteKey("comment")
 	}
 
 	for k, v := range share.Params {
@@ -159,9 +163,8 @@ func saveShare(w http.ResponseWriter, r *http.Request) {
 
 	section.Key("vfs objects").SetValue(strings.Join(vfs, " "))
 
-	createConfigBackup()
-	if err := cfg.SaveTo(path); err != nil {
-		http.Error(w, "Failed to save smb.conf", 500)
+	if err := validateAndSaveSmbConf(cfg, path); err != nil {
+		http.Error(w, "Ошибка сохранения smb.conf: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
@@ -186,8 +189,10 @@ func deleteShare(w http.ResponseWriter, r *http.Request) {
 	}
 
 	cfg.DeleteSection(req.Name)
-	createConfigBackup()
-	cfg.SaveTo(path)
+	if err := validateAndSaveSmbConf(cfg, path); err != nil {
+		http.Error(w, "Ошибка сохранения smb.conf: "+err.Error(), http.StatusBadRequest)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -238,12 +243,60 @@ func saveGlobalConfig(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	createConfigBackup()
-	if err := cfg.SaveTo(path); err != nil {
-		http.Error(w, "Failed to save smb.conf", 500)
+	if err := validateAndSaveSmbConf(cfg, path); err != nil {
+		http.Error(w, "Ошибка сохранения smb.conf: "+err.Error(), http.StatusBadRequest)
 		return
 	}
 	w.WriteHeader(http.StatusOK)
+}
+
+// validateAndSaveSmbConf записывает конфиг без обратных кавычек вокруг ключей с ":",
+// проверяет его через testparm (если установлен) и атомарно заменяет основной файл
+func validateAndSaveSmbConf(cfg *ini.File, targetPath string) error {
+	var buf bytes.Buffer
+	if _, err := cfg.WriteTo(&buf); err != nil {
+		return err
+	}
+	// gopkg.in/ini.v1 оборачивает ключи с ":" в обратные кавычки; снимаем их для Samba
+	lines := strings.Split(buf.String(), "\n")
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "`") {
+			if eqIdx := strings.Index(trimmed, "="); eqIdx > 0 {
+				rawKey := strings.TrimSpace(trimmed[:eqIdx])
+				if strings.HasPrefix(rawKey, "`") && strings.HasSuffix(rawKey, "`") {
+					cleanKey := strings.Trim(rawKey, "`")
+					lines[i] = cleanKey + " = " + strings.TrimSpace(trimmed[eqIdx+1:])
+				}
+			}
+		}
+	}
+	content := strings.Join(lines, "\n")
+
+	tmpFile, err := os.CreateTemp(filepath.Dir(targetPath), "smb.conf.tmp.*")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmpFile.Name()
+	defer os.Remove(tmpPath)
+
+	if _, err := tmpFile.WriteString(content); err != nil {
+		tmpFile.Close()
+		return err
+	}
+	if err := tmpFile.Close(); err != nil {
+		return err
+	}
+
+	// Если testparm доступен в системе — валидируем конфиг до перезаписи
+	if testparmPath, err := exec.LookPath("testparm"); err == nil {
+		if out, err := exec.Command(testparmPath, "-s", tmpPath).CombinedOutput(); err != nil {
+			return fmt.Errorf("ошибка testparm: %s", strings.TrimSpace(string(out)))
+		}
+	}
+
+	createConfigBackup()
+	return os.Rename(tmpPath, targetPath)
 }
 
 func createConfigBackup() {

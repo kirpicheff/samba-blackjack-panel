@@ -3,6 +3,8 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -132,11 +134,13 @@ func performSnapshots(settings AutomationSettings) {
 			continue
 		}
 
-		// Команда для создания снимка через хардлинки
-		// Используем find, чтобы исключить папку .snapshots и избежать бесконечной рекурсии
-		// Это критически важно для предотвращения переполнения диска и высокой нагрузки на I/O
-		cmd := exec.Command("sh", "-c", fmt.Sprintf("find \"%s\" -mindepth 1 -maxdepth 1 ! -name '.snapshots' -exec cp -al -t \"%s\" {} +", sharePath, dest))
-		cmd.Run()
+		// Копируем дерево файлов через хардлинки без вызова shell,
+		// пропуская папку .snapshots во избежание бесконечной рекурсии
+		if err := copyHardlinkTree(sharePath, dest); err != nil {
+			log.Printf("Ошибка создания снимка для %s: %v", sharePath, err)
+			_ = os.RemoveAll(dest)
+			continue
+		}
 
 		// Ротация снимков: удаляем все лишние старые копии, пока их количество не придет в норму
 		for {
@@ -196,4 +200,44 @@ func performRecycleCleanup(days int) {
 		// Удаляем пустые папки
 		exec.Command("find", fullPath, "-type", "d", "-empty", "-delete").Run()
 	}
+}
+
+// copyHardlinkTree рекурсивно создаёт копию директории через жёсткие ссылки, исключая .snapshots
+func copyHardlinkTree(srcRoot, dstRoot string) error {
+	cleanSrc := filepath.Clean(srcRoot)
+	return filepath.WalkDir(cleanSrc, func(currentPath string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(cleanSrc, currentPath)
+		if err != nil {
+			return err
+		}
+		if rel == "." {
+			return nil
+		}
+		// Исключаем служебную папку со снимками
+		if d.Name() == ".snapshots" {
+			if d.IsDir() {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		target := filepath.Join(dstRoot, rel)
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.MkdirAll(target, info.Mode().Perm())
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			linkDest, err := os.Readlink(currentPath)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(linkDest, target)
+		}
+		return os.Link(currentPath, target)
+	})
 }

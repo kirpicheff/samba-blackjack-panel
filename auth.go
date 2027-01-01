@@ -16,6 +16,7 @@ import (
 type SessionData struct {
 	Expiry   time.Time
 	Username string
+	Role     string
 }
 
 var sessions = make(map[string]SessionData)
@@ -114,6 +115,7 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 	sessions[token] = SessionData{
 		Expiry:   time.Now().Add(24 * time.Hour),
 		Username: user.Username,
+		Role:     user.Role,
 	}
 	sessionsMu.Unlock()
 
@@ -141,14 +143,17 @@ func loginHandler(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]string{
-		"token": token,
-		"role":  user.Role,
-		"user":  user.Username,
-		"csrf":  csrfToken,
+		"role": user.Role,
+		"user": user.Username,
+		"csrf": csrfToken,
 	})
 }
 
 func logoutHandler(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
 	cookie, err := r.Cookie(sessionCookieName)
 	if err == nil {
 		sessionsMu.Lock()
@@ -181,25 +186,41 @@ func logoutHandler(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 }
 
+func getCurrentSession(r *http.Request) (SessionData, bool) {
+	cookie, err := r.Cookie(sessionCookieName)
+	if err != nil {
+		return SessionData{}, false
+	}
+
+	sessionsMu.RLock()
+	sess, ok := sessions[cookie.Value]
+	sessionsMu.RUnlock()
+
+	if !ok || time.Now().After(sess.Expiry) {
+		return SessionData{}, false
+	}
+	return sess, true
+}
+
 func authMiddleware(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		cookie, err := r.Cookie(sessionCookieName)
-		if err != nil {
+		if _, ok := getCurrentSession(r); !ok {
 			http.Error(w, "Unauthorized", 401)
 			return
 		}
-
-		sessionsMu.RLock()
-		sess, v := sessions[cookie.Value]
-		sessionsMu.RUnlock()
-
-		if !v || time.Now().After(sess.Expiry) {
-			http.Error(w, "Unauthorized", 401)
-			return
-		}
-
 		next(w, r)
 	}
+}
+
+func requireRole(role string, next http.HandlerFunc) http.HandlerFunc {
+	return authMiddleware(func(w http.ResponseWriter, r *http.Request) {
+		sess, ok := getCurrentSession(r)
+		if !ok || sess.Role != role {
+			http.Error(w, "Forbidden: insufficient permissions", http.StatusForbidden)
+			return
+		}
+		next(w, r)
+	})
 }
 
 func getAdminsHandler(w http.ResponseWriter, r *http.Request) {
@@ -253,10 +274,26 @@ func changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 	http.Error(w, "User not found", 404)
 }
 
+func isValidAdminRole(role string) bool {
+	return role == "superadmin" || role == "admin" || role == "viewer"
+}
+
 func createAdminHandler(w http.ResponseWriter, r *http.Request) {
 	var newUser AdminUser
 	if err := json.NewDecoder(r.Body).Decode(&newUser); err != nil {
 		http.Error(w, "Bad request", 400)
+		return
+	}
+
+	if newUser.Username == "" || len(newUser.Password) < 6 {
+		http.Error(w, "Логин обязателен, минимальная длина пароля — 6 символов", http.StatusBadRequest)
+		return
+	}
+	if newUser.Role == "" {
+		newUser.Role = "admin"
+	}
+	if !isValidAdminRole(newUser.Role) {
+		http.Error(w, "Недопустимая роль пользователя", http.StatusBadRequest)
 		return
 	}
 
@@ -271,6 +308,12 @@ func createAdminHandler(w http.ResponseWriter, r *http.Request) {
 
 	adminsMu.Lock()
 	defer adminsMu.Unlock()
+	for _, a := range admins {
+		if a.Username == newUser.Username {
+			http.Error(w, "Администратор с таким логином уже существует", http.StatusConflict)
+			return
+		}
+	}
 	admins = append(admins, newUser)
 	saveAdminsNoLock()
 	w.WriteHeader(http.StatusCreated)
@@ -278,8 +321,16 @@ func createAdminHandler(w http.ResponseWriter, r *http.Request) {
 
 func deleteAdminHandler(w http.ResponseWriter, r *http.Request) {
 	username := r.URL.Query().Get("username")
+	if username == "" {
+		http.Error(w, "Не указан логин администратора", http.StatusBadRequest)
+		return
+	}
 	if username == "admin" {
 		http.Error(w, "Нельзя удалить основного администратора", 400)
+		return
+	}
+	if sess, ok := getCurrentSession(r); ok && sess.Username == username {
+		http.Error(w, "Нельзя удалить текущую учётную запись", http.StatusBadRequest)
 		return
 	}
 

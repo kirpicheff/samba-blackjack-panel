@@ -2,7 +2,9 @@ package main
 
 import (
 	"log"
+	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -54,8 +56,8 @@ func main() {
 	http.HandleFunc("/api/discovery/control", authMiddleware(controlDiscoveryHandler))
 
 	http.HandleFunc("/api/panel/admins", authMiddleware(getAdminsHandler))
-	http.HandleFunc("/api/panel/admins/create", authMiddleware(createAdminHandler))
-	http.HandleFunc("/api/panel/admins/delete", authMiddleware(deleteAdminHandler))
+	http.HandleFunc("/api/panel/admins/create", requireRole("superadmin", createAdminHandler))
+	http.HandleFunc("/api/panel/admins/delete", requireRole("superadmin", deleteAdminHandler))
 	http.HandleFunc("/api/panel/admins/password", authMiddleware(changePasswordHandler))
 
 	http.HandleFunc("/api/files/list", authMiddleware(listContentHandler))
@@ -122,33 +124,50 @@ var (
 	ips   = make(map[string][]time.Time)
 )
 
+func getClientIP(r *http.Request) string {
+	// Заголовки прокси учитываем только при явном TRUST_PROXY=true
+	if strings.EqualFold(os.Getenv("TRUST_PROXY"), "true") {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			return strings.TrimSpace(strings.Split(xff, ",")[0])
+		}
+		if xri := r.Header.Get("X-Real-IP"); xri != "" {
+			return strings.TrimSpace(xri)
+		}
+	}
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
 func isRateAllowed(r *http.Request) bool {
-	// 1. Получаем реальный IP (учитываем прокси)
-	ip := r.Header.Get("X-Forwarded-For")
-	if ip == "" {
-		ip = r.Header.Get("X-Real-IP")
+	ip := getClientIP(r)
+	isLogin := r.URL.Path == "/api/login"
+	key := ip
+	limit := 120
+	window := 10 * time.Second
+	if isLogin {
+		key = ip + "|login"
+		limit = 10
+		window = time.Minute
 	}
-	if ip == "" {
-		ip = r.RemoteAddr
-	}
-	// Берём только первый IP из списка и убираем порт
-	ip = strings.Split(ip, ",")[0]
-	ip = strings.Split(ip, ":")[0]
 
 	ipsMu.Lock()
 	defer ipsMu.Unlock()
 
 	now := time.Now()
-	window := 10 * time.Second
-	limit := 30
 
-	// 2. Очистка старых данных (предотвращение memory leak)
-	// Очищаем каждые 1000 новых записей или по размеру мапы
+	// Очистка старых данных при росте карты (предотвращение memory leak)
 	if len(ips) > 500 {
 		for k, timestamps := range ips {
+			maxAge := 10 * time.Second
+			if strings.HasSuffix(k, "|login") {
+				maxAge = time.Minute
+			}
 			var active []time.Time
 			for _, t := range timestamps {
-				if now.Sub(t) < window {
+				if now.Sub(t) < maxAge {
 					active = append(active, t)
 				}
 			}
@@ -160,19 +179,19 @@ func isRateAllowed(r *http.Request) bool {
 		}
 	}
 
-	// 3. Проверка текущего IP
+	// Проверка текущего IP
 	var active []time.Time
-	for _, t := range ips[ip] {
+	for _, t := range ips[key] {
 		if now.Sub(t) < window {
 			active = append(active, t)
 		}
 	}
 
 	if len(active) >= limit {
-		ips[ip] = active
+		ips[key] = active
 		return false
 	}
 
-	ips[ip] = append(active, now)
+	ips[key] = append(active, now)
 	return true
 }

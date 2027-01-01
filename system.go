@@ -4,10 +4,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
+	"strconv"
 	"strings"
 	"time"
 
@@ -15,8 +18,25 @@ import (
 	"gopkg.in/ini.v1"
 )
 
+var (
+	reValidOctalMode = regexp.MustCompile(`^[0-7]{3,4}$`)
+	reValidUnixName  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
+	allowedActions   = map[string]bool{"start": true, "stop": true, "restart": true, "reload": true}
+	allowedDiscovery = map[string]bool{"wsdd2": true, "avahi-daemon": true}
+)
+
 var upgrader = websocket.Upgrader{
-	CheckOrigin: func(r *http.Request) bool { return true },
+	CheckOrigin: func(r *http.Request) bool {
+		origin := r.Header.Get("Origin")
+		if origin == "" {
+			return false
+		}
+		u, err := url.Parse(origin)
+		if err != nil {
+			return false
+		}
+		return strings.EqualFold(u.Host, r.Host)
+	},
 }
 
 func getSambaStatus(w http.ResponseWriter, r *http.Request) {
@@ -192,10 +212,23 @@ func getServiceStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 func controlServiceHandler(w http.ResponseWriter, r *http.Request) {
-	var req struct { Action string `json:"action"` }
-	json.NewDecoder(r.Body).Decode(&req)
-	if os.PathSeparator == '\\' { w.WriteHeader(http.StatusOK); return }
-	exec.Command("systemctl", req.Action, "smbd").Run()
+	var req struct{ Action string `json:"action"` }
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+	if !allowedActions[req.Action] {
+		http.Error(w, "Недопустимое действие сервиса", http.StatusBadRequest)
+		return
+	}
+	if runtime.GOOS == "windows" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if out, err := exec.Command("systemctl", req.Action, "smbd").CombinedOutput(); err != nil {
+		http.Error(w, "Ошибка systemctl: "+string(out), http.StatusInternalServerError)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -229,9 +262,22 @@ func controlDiscoveryHandler(w http.ResponseWriter, r *http.Request) {
 		Service string `json:"service"`
 		Action  string `json:"action"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
-	if os.PathSeparator == '\\' { w.WriteHeader(http.StatusOK); return }
-	exec.Command("systemctl", req.Action, req.Service).Run()
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+	if !allowedDiscovery[req.Service] || (req.Action != "start" && req.Action != "stop" && req.Action != "restart") {
+		http.Error(w, "Недопустимый сервис или действие", http.StatusBadRequest)
+		return
+	}
+	if runtime.GOOS == "windows" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if out, err := exec.Command("systemctl", req.Action, req.Service).CombinedOutput(); err != nil {
+		http.Error(w, "Ошибка systemctl: "+string(out), http.StatusInternalServerError)
+		return
+	}
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -319,7 +365,22 @@ func getDiskUsageHandler(w http.ResponseWriter, r *http.Request) {
 		fmt.Sscanf(strings.TrimSuffix(fields[4], "%"), "%f", &percent)
 		usage := DiskUsage{Path: p, MountPoint: fields[0], Total: fields[1], Used: fields[2], Free: fields[3], Percent: percent, Shares: []string{}}
 		for _, section := range cfg.Sections() {
-			if strings.HasPrefix(section.Key("path").String(), mount) { usage.Shares = append(usage.Shares, section.Name()) }
+			sp := section.Key("path").String()
+			if sp == "" {
+				continue
+			}
+			cleanSP := filepath.Clean(sp)
+			cleanMount := filepath.Clean(mount)
+			if cleanMount == "/" {
+				if cleanSP == "/" || strings.HasPrefix(cleanSP, "/") {
+					// Для корня добавляем только если это та же точка монтирования
+					if cleanSP == p || filepath.Dir(cleanSP) == "/" {
+						usage.Shares = append(usage.Shares, section.Name())
+					}
+				}
+			} else if cleanSP == cleanMount || strings.HasPrefix(cleanSP, cleanMount+"/") {
+				usage.Shares = append(usage.Shares, section.Name())
+			}
 		}
 		results = append(results, usage)
 	}
@@ -356,22 +417,58 @@ func getAuditLogsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func clearRecycleBinsHandler(w http.ResponseWriter, r *http.Request) {
+	type RecycleClearResult struct {
+		Share   string `json:"share"`
+		Cleared int    `json:"cleared"`
+		Error   string `json:"error,omitempty"`
+	}
 	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) { path = devSmbConfPath }
-	cfg, _ := ini.Load(path)
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		path = devSmbConfPath
+	}
+	cfg, err := ini.Load(path)
+	if err != nil {
+		http.Error(w, "Не удалось прочитать smb.conf", http.StatusInternalServerError)
+		return
+	}
+	results := []RecycleClearResult{}
 	for _, section := range cfg.Sections() {
-		if !strings.Contains(section.Key("vfs objects").String(), "recycle") { continue }
+		if !strings.Contains(section.Key("vfs objects").String(), "recycle") {
+			continue
+		}
+		res := RecycleClearResult{Share: section.Name()}
 		sharePath := section.Key("path").String()
 		repo := section.Key("recycle:repository").String()
-		if repo == "" { repo = ".recycle" }
-		fullPath := filepath.Join(sharePath, strings.Split(repo, "/")[0])
-		if os.PathSeparator == '\\' { continue }
-		files, _ := os.ReadDir(fullPath)
-		for _, f := range files {
-			os.RemoveAll(filepath.Join(fullPath, f.Name()))
+		if repo == "" {
+			repo = ".recycle"
 		}
+		fullPath := filepath.Join(sharePath, strings.Split(repo, "/")[0])
+		if runtime.GOOS == "windows" {
+			results = append(results, res)
+			continue
+		}
+		if !isPathSafe(fullPath) {
+			res.Error = "Путь корзины вне разрешённой директории"
+			results = append(results, res)
+			continue
+		}
+		files, err := os.ReadDir(fullPath)
+		if err != nil {
+			res.Error = err.Error()
+			results = append(results, res)
+			continue
+		}
+		for _, f := range files {
+			if err := os.RemoveAll(filepath.Join(fullPath, f.Name())); err != nil {
+				res.Error = err.Error()
+			} else {
+				res.Cleared++
+			}
+		}
+		results = append(results, res)
 	}
-	w.WriteHeader(http.StatusOK)
+	w.Header().Set("Content-Type", "application/json")
+	json.NewEncoder(w).Encode(results)
 }
 
 func getPathPermissionsHandler(w http.ResponseWriter, r *http.Request) {
@@ -380,19 +477,24 @@ func getPathPermissionsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Path is required", 400)
 		return
 	}
+	if !isPathSafe(path) {
+		http.Error(w, "Доступ запрещен: путь вне разрешенных директорий", http.StatusForbidden)
+		return
+	}
 
-	if os.PathSeparator == '\\' {
+	if runtime.GOOS == "windows" {
 		perms := PathPermissions{
 			Path:  path,
 			Owner: "admin",
 			Group: "admins",
 			Mode:  "0755",
 		}
+		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(perms)
 		return
 	}
 
-	cmd := exec.Command("stat", "-c", "%U:%G:%a", path)
+	cmd := exec.Command("stat", "-c", "%U:%G:%a", "--", path)
 	out, err := cmd.Output()
 	if err != nil {
 		http.Error(w, "Failed to get stats: "+err.Error(), 500)
@@ -412,8 +514,8 @@ func getPathPermissionsHandler(w http.ResponseWriter, r *http.Request) {
 		Mode:  parts[2],
 	}
 
-	// Try to get ACLs if available
-	aclCmd := exec.Command("getfacl", "-cp", path)
+	// Попытка получить ACL, если утилита установлена
+	aclCmd := exec.Command("getfacl", "-cp", "--", path)
 	aclOut, _ := aclCmd.Output()
 	perms.ACLs = string(aclOut)
 
@@ -433,15 +535,31 @@ func updatePathPermissionsHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Bad request", 400)
 		return
 	}
+	if !isPathSafe(req.Path) {
+		http.Error(w, "Доступ запрещен: путь вне разрешенных директорий", http.StatusForbidden)
+		return
+	}
+	if req.Owner != "" && (!reValidUnixName.MatchString(req.Owner) || strings.HasPrefix(req.Owner, "-")) {
+		http.Error(w, "Некорректное имя владельца", http.StatusBadRequest)
+		return
+	}
+	if req.Group != "" && (!reValidUnixName.MatchString(req.Group) || strings.HasPrefix(req.Group, "-")) {
+		http.Error(w, "Некорректное имя группы", http.StatusBadRequest)
+		return
+	}
+	if req.Mode != "" && !reValidOctalMode.MatchString(req.Mode) {
+		http.Error(w, "Некорректный формат прав (ожидается 3-4 восьмеричные цифры)", http.StatusBadRequest)
+		return
+	}
 
-	if os.PathSeparator == '\\' {
+	if runtime.GOOS == "windows" {
 		w.WriteHeader(http.StatusOK)
 		return
 	}
 
 	// Chown
 	if req.Owner != "" && req.Group != "" {
-		args := []string{req.Owner + ":" + req.Group, req.Path}
+		args := []string{req.Owner + ":" + req.Group, "--", req.Path}
 		if req.Recursive {
 			args = append([]string{"-R"}, args...)
 		}
@@ -453,7 +571,7 @@ func updatePathPermissionsHandler(w http.ResponseWriter, r *http.Request) {
 
 	// Chmod
 	if req.Mode != "" {
-		args := []string{req.Mode, req.Path}
+		args := []string{req.Mode, "--", req.Path}
 		if req.Recursive {
 			args = append([]string{"-R"}, args...)
 		}
@@ -487,19 +605,30 @@ func closeOpenFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if req.PID == "" {
-		http.Error(w, "PID is required", 400)
+	pid, err := strconv.Atoi(strings.TrimSpace(req.PID))
+	if err != nil || pid <= 0 {
+		http.Error(w, "Некорректный PID", http.StatusBadRequest)
+		return
+	}
+	pidStr := strconv.Itoa(pid)
+
+	if runtime.GOOS == "windows" {
+		w.WriteHeader(http.StatusOK)
 		return
 	}
 
-	// Принудительно завершаем процесс, который держит файл
-	var cmd *exec.Cmd
-	if os.PathSeparator == '\\' {
-		cmd = exec.Command("taskkill", "/F", "/PID", req.PID)
-	} else {
-		cmd = exec.Command("kill", "-9", req.PID)
+	// Проверяем, что процесс действительно smbd, чтобы нельзя было завершить произвольный процесс
+	commBytes, err := os.ReadFile(filepath.Join("/proc", pidStr, "comm"))
+	if err != nil {
+		http.Error(w, "Процесс не найден", http.StatusNotFound)
+		return
+	}
+	if strings.TrimSpace(string(commBytes)) != "smbd" {
+		http.Error(w, "Запрещено: завершение разрешено только для процессов smbd", http.StatusForbidden)
+		return
 	}
 
+	cmd := exec.Command("kill", "-9", pidStr)
 	if err := cmd.Run(); err != nil {
 		http.Error(w, "Не удалось закрыть файл: "+err.Error(), 500)
 		return

@@ -27,6 +27,26 @@ let currentFMPath = '/';
 let allSessions = [];
 let allOpenFiles = [];
 
+function escapeHtml(value) {
+    return String(value ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function showToast(message) {
+    const existing = document.getElementById('panel-toast');
+    if (existing) existing.remove();
+    const toast = document.createElement('div');
+    toast.id = 'panel-toast';
+    toast.innerText = String(message ?? '');
+    toast.style.cssText = 'position:fixed;bottom:24px;right:24px;z-index:9999;background:#0f172a;color:#fff;padding:12px 18px;border-radius:12px;font-size:0.875rem;box-shadow:0 10px 25px rgba(0,0,0,0.25);';
+    document.body.appendChild(toast);
+    setTimeout(() => toast.remove(), 3000);
+}
+
 async function loadLanguage(lang) {
     if (i18n_data[lang]) return;
     try {
@@ -101,13 +121,15 @@ function showTab(tabName, element) {
     const titles = {
         'dashboard': i18n('nav_dashboard'),
         'shares': i18n('nav_shares'),
+        'files': i18n('nav_files'),
         'users': i18n('nav_users'),
         'groups': i18n('nav_groups'),
         'global': i18n('nav_global'),
         'logs': i18n('nav_logs'),
         'audit': i18n('nav_audit'),
         'automation': i18n('nav_automation'),
-        'quotas': i18n('nav_quotas')
+        'quotas': i18n('nav_quotas'),
+        'openfiles': i18n('nav_openfiles')
     };
     const pageTitle = document.getElementById('page-title');
     if (pageTitle) pageTitle.innerText = titles[tabName] || 'Samba Panel';
@@ -214,9 +236,9 @@ function renderSessions() {
 
             const tr = document.createElement('tr');
             tr.innerHTML = `
-                <td><strong>${user}</strong></td>
-                <td class="mono" style="font-size: 0.8rem;">${machine}</td>
-                <td><span class="badge" style="background: rgba(59, 130, 246, 0.1); color: var(--accent-blue); border:none;">${protocol}</span></td>
+                <td><strong>${escapeHtml(user)}</strong></td>
+                <td class="mono" style="font-size: 0.8rem;">${escapeHtml(machine)}</td>
+                <td><span class="badge" style="background: rgba(59, 130, 246, 0.1); color: var(--accent-blue); border:none;">${escapeHtml(protocol)}</span></td>
             `;
             sessionTable.appendChild(tr);
         } catch (err) { console.error('Render session row error:', err); }
@@ -279,15 +301,19 @@ async function loadShares() {
                 `<span class="badge online" style="font-size:0.6rem">${i18n('recycle_active')}</span>` :
                 `<span class="badge" style="color:#64748b; font-size:0.6rem">${i18n('recycle_off')}</span>`;
 
-            table.innerHTML += `<tr>
-                <td><strong>${share.name}</strong></td>
-                <td><span class="mono">${share.path}</span></td>
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><strong>${escapeHtml(share.name)}</strong></td>
+                <td><span class="mono">${escapeHtml(share.path)}</span></td>
                 <td>${recycleStatus}</td>
                 <td>
-                    <button class="btn-action btn-outline" onclick='openShareModal(${JSON.stringify(share)})'><i data-lucide="edit-3" style="width:14px"></i></button>
-                    <button class="btn-action btn-outline" style="color: #ef4444;" onclick="deleteShare('${share.name}')"><i data-lucide="trash-2" style="width:14px"></i></button>
+                    <button class="btn-action btn-outline js-edit-share"><i data-lucide="edit-3" style="width:14px"></i></button>
+                    <button class="btn-action btn-outline js-delete-share" style="color: #ef4444;"><i data-lucide="trash-2" style="width:14px"></i></button>
                 </td>
-            </tr>`;
+            `;
+            tr.querySelector('.js-edit-share').addEventListener('click', () => openShareModal(share));
+            tr.querySelector('.js-delete-share').addEventListener('click', () => deleteShare(share.name));
+            table.appendChild(tr);
         });
         if (window.lucide) lucide.createIcons();
     } catch (e) { console.error(e); }
@@ -762,15 +788,19 @@ async function loadUsers() {
         table.innerHTML = '';
 
         data.forEach(user => {
-            table.innerHTML += `<tr>
-                <td><strong>${user.username}</strong></td>
-                <td><span class="mono">${user.uid}</span></td>
-                <td>${user.full_name || '-'}</td>
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><strong>${escapeHtml(user.username)}</strong></td>
+                <td><span class="mono">${escapeHtml(user.uid)}</span></td>
+                <td>${escapeHtml(user.full_name || '-')}</td>
                 <td>
-                    <button class="btn-action btn-outline" onclick="openPasswordModal('${user.username}')"><i data-lucide="key" style="width:14px"></i></button>
-                    <button class="btn-action btn-outline" style="color: #ef4444;" onclick="deleteUser('${user.username}')"><i data-lucide="trash-2" style="width:14px"></i></button>
+                    <button class="btn-action btn-outline js-user-pass"><i data-lucide="key" style="width:14px"></i></button>
+                    <button class="btn-action btn-outline js-user-del" style="color: #ef4444;"><i data-lucide="trash-2" style="width:14px"></i></button>
                 </td>
-            </tr>`;
+            `;
+            tr.querySelector('.js-user-pass').addEventListener('click', () => openPasswordModal(user.username));
+            tr.querySelector('.js-user-del').addEventListener('click', () => deleteUser(user.username));
+            table.appendChild(tr);
         });
         if (window.lucide) lucide.createIcons();
     } catch (e) { console.error(e); }
@@ -832,18 +862,22 @@ async function loadGroups() {
 
         groups.forEach(group => {
             const members = group.members && group.members.length > 0
-                ? group.members.map(m => `<span class="badge" style="background: rgba(59, 130, 246, 0.1); color: var(--accent-blue); border:none; margin: 2px;">${m}</span>`).join('')
+                ? group.members.map(m => `<span class="badge" style="background: rgba(59, 130, 246, 0.1); color: var(--accent-blue); border:none; margin: 2px;">${escapeHtml(m)}</span>`).join('')
                 : `<span style="color: #94a3b8; font-size: 0.8rem;">${i18n('label_no_members')}</span>`;
 
-            table.innerHTML += `<tr>
-                <td><strong>${group.name}</strong></td>
-                <td><span class="mono">${group.gid}</span></td>
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><strong>${escapeHtml(group.name)}</strong></td>
+                <td><span class="mono">${escapeHtml(group.gid)}</span></td>
                 <td style="max-width: 300px; white-space: normal;">${members}</td>
                 <td>
-                    <button class="btn-action btn-outline" onclick="openGroupMembersModal('${group.name}')" title="Участники"><i data-lucide="users" style="width:14px"></i></button>
-                    <button class="btn-action btn-outline" style="color: #ef4444;" onclick="deleteGroup('${group.name}')" title="Удалить"><i data-lucide="trash-2" style="width:14px"></i></button>
+                    <button class="btn-action btn-outline js-grp-members" title="Участники"><i data-lucide="users" style="width:14px"></i></button>
+                    <button class="btn-action btn-outline js-grp-del" style="color: #ef4444;" title="Удалить"><i data-lucide="trash-2" style="width:14px"></i></button>
                 </td>
-            </tr>`;
+            `;
+            tr.querySelector('.js-grp-members').addEventListener('click', () => openGroupMembersModal(group.name));
+            tr.querySelector('.js-grp-del').addEventListener('click', () => deleteGroup(group.name));
+            table.appendChild(tr);
         });
         if (window.lucide) lucide.createIcons();
     } catch (e) { console.error(e); }
@@ -911,14 +945,17 @@ async function loadGroupMembers(groupName) {
     table.innerHTML = '';
     if (group.members) {
         group.members.forEach(m => {
-            table.innerHTML += `<tr>
-                <td><strong>${m}</strong></td>
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><strong>${escapeHtml(m)}</strong></td>
                 <td>
-                    <button class="btn-action btn-outline" style="color: #ef4444; padding: 4px 8px;" onclick="removeGroupMember('${group.name}', '${m}')">
-                        <i data-lucide="user-minus" style="width:14px"></i> ${i18n('table_actions')}
+                    <button class="btn-action btn-outline js-rm-member" style="color: #ef4444; padding: 4px 8px;">
+                        <i data-lucide="user-minus" style="width:14px"></i> ${escapeHtml(i18n('table_actions'))}
                     </button>
                 </td>
-            </tr>`;
+            `;
+            tr.querySelector('.js-rm-member').addEventListener('click', () => removeGroupMember(group.name, m));
+            table.appendChild(tr);
         });
     }
     if (window.lucide) lucide.createIcons();
@@ -1062,13 +1099,14 @@ async function loadAuditLogs() {
             if (entry.action === 'rename') actionColor = '#f59e0b';
             if (entry.action === 'mkdir') actionColor = 'var(--status-online)';
 
+            const safeFile = escapeHtml(entry.file);
             table.innerHTML += `
                 <tr>
-                    <td style="font-size: 0.75rem; color: var(--text-secondary);">${entry.timestamp}</td>
-                    <td><strong>${entry.user}</strong></td>
-                    <td class="mono" style="font-size: 0.75rem;">${entry.ip}</td>
-                    <td><span class="badge" style="background: ${actionColor}; color: white; border: none; padding: 2px 8px;">${entry.action.toUpperCase()}</span></td>
-                    <td style="font-size: 0.8rem; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${entry.file}">${entry.file}</td>
+                    <td style="font-size: 0.75rem; color: var(--text-secondary);">${escapeHtml(entry.timestamp)}</td>
+                    <td><strong>${escapeHtml(entry.user)}</strong></td>
+                    <td class="mono" style="font-size: 0.75rem;">${escapeHtml(entry.ip)}</td>
+                    <td><span class="badge" style="background: ${actionColor}; color: white; border: none; padding: 2px 8px;">${escapeHtml((entry.action || '').toUpperCase())}</span></td>
+                    <td style="font-size: 0.8rem; max-width: 300px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;" title="${safeFile}">${safeFile}</td>
                 </tr>
             `;
         });
@@ -1104,7 +1142,7 @@ async function clearRecycleBins() {
 }
 
 async function logout() {
-    await fetch('/api/logout');
+    await fetch('/api/logout', { method: 'POST' });
     window.location.href = '/login.html';
 }
 
@@ -1404,15 +1442,19 @@ async function loadPanelAdmins() {
     table.innerHTML = '';
     admins.forEach(a => {
         const isSelf = a.username === localStorage.getItem('panel_user');
-        const deleteBtn = (a.username !== 'admin' && !isSelf)
-            ? `<button class="btn-action btn-outline" style="color: #ef4444; padding: 4px 8px;" onclick="deletePanelAdmin('${a.username}')"><i data-lucide="trash-2" style="width:14px"></i></button>`
-            : `<span style="color: var(--text-secondary); font-size: 0.7rem;">${i18n('label_protected')}</span>`;
+        const tr = document.createElement('tr');
+        const deleteCell = (a.username !== 'admin' && !isSelf)
+            ? `<button class="btn-action btn-outline js-del-admin" style="color: #ef4444; padding: 4px 8px;"><i data-lucide="trash-2" style="width:14px"></i></button>`
+            : `<span style="color: var(--text-secondary); font-size: 0.7rem;">${escapeHtml(i18n('label_protected'))}</span>`;
 
-        table.innerHTML += `<tr>
-            <td><strong>${a.username} ${isSelf ? `<span style="color: var(--accent-blue)">(${i18n('label_you')})</span>` : ''}</strong></td>
-            <td><span class="badge" style="background: rgba(59, 130, 246, 0.1); color: var(--accent-blue); border:none;">${a.role}</span></td>
-            <td>${deleteBtn}</td>
-        </tr>`;
+        tr.innerHTML = `
+            <td><strong>${escapeHtml(a.username)} ${isSelf ? `<span style="color: var(--accent-blue)">(${escapeHtml(i18n('label_you'))})</span>` : ''}</strong></td>
+            <td><span class="badge" style="background: rgba(59, 130, 246, 0.1); color: var(--accent-blue); border:none;">${escapeHtml(a.role)}</span></td>
+            <td>${deleteCell}</td>
+        `;
+        const btn = tr.querySelector('.js-del-admin');
+        if (btn) btn.addEventListener('click', () => deletePanelAdmin(a.username));
+        table.appendChild(tr);
     });
     if (window.lucide) lucide.createIcons();
 }
@@ -1520,23 +1562,28 @@ async function loadFileManager(path = null) {
             const icon = f.is_dir ? 'folder' : 'file';
             const size = f.is_dir ? '-' : formatBytes(f.size);
             const fullPath = (currentFMPath === '/' ? '' : currentFMPath) + '/' + f.name;
-            const nameClick = f.is_dir ? `onclick="loadFileManager('${fullPath.replace(/\\/g, '/')}')"` : '';
 
-            container.innerHTML += `
-                <tr>
-                    <td ${nameClick} style="${f.is_dir ? 'cursor:pointer; color: var(--accent-blue); font-weight:600;' : ''}">
-                        <i data-lucide="${icon}" style="width:16px; vertical-align: middle; margin-right: 8px; opacity: 0.7;"></i>
-                        ${f.name}
-                    </td>
-                    <td class="mono" style="font-size: 0.8rem;">${size}</td>
-                    <td class="mono" style="font-size: 0.8rem; color: var(--text-secondary);">${f.mod_time}</td>
-                    <td>
-                        <button class="btn-action btn-outline" onclick="fmRename('${f.name}')"><i data-lucide="edit-3" style="width:14px"></i></button>
-                        <button class="btn-action btn-outline" onclick="openPathPermissionsFM('${f.name}')" title="${i18n('modal_tab_permissions')}"><i data-lucide="shield" style="width:14px"></i></button>
-                        <button class="btn-action btn-outline" style="color: #ef4444;" onclick="fmDelete('${f.name}')"><i data-lucide="trash-2" style="width:14px"></i></button>
-                    </td>
-                </tr>
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td class="js-fm-name" style="${f.is_dir ? 'cursor:pointer; color: var(--accent-blue); font-weight:600;' : ''}">
+                    <i data-lucide="${icon}" style="width:16px; vertical-align: middle; margin-right: 8px; opacity: 0.7;"></i>
+                    ${escapeHtml(f.name)}
+                </td>
+                <td class="mono" style="font-size: 0.8rem;">${escapeHtml(size)}</td>
+                <td class="mono" style="font-size: 0.8rem; color: var(--text-secondary);">${escapeHtml(f.mod_time)}</td>
+                <td>
+                    <button class="btn-action btn-outline js-fm-rename"><i data-lucide="edit-3" style="width:14px"></i></button>
+                    <button class="btn-action btn-outline js-fm-perm" title="${escapeHtml(i18n('modal_tab_permissions'))}"><i data-lucide="shield" style="width:14px"></i></button>
+                    <button class="btn-action btn-outline js-fm-del" style="color: #ef4444;"><i data-lucide="trash-2" style="width:14px"></i></button>
+                </td>
             `;
+            if (f.is_dir) {
+                tr.querySelector('.js-fm-name').addEventListener('click', () => loadFileManager(fullPath.replace(/\\/g, '/')));
+            }
+            tr.querySelector('.js-fm-rename').addEventListener('click', () => fmRename(f.name));
+            tr.querySelector('.js-fm-perm').addEventListener('click', () => openPathPermissionsFM(f.name));
+            tr.querySelector('.js-fm-del').addEventListener('click', () => fmDelete(f.name));
+            container.appendChild(tr);
         });
         if (window.lucide) lucide.createIcons();
     } catch (e) {
@@ -1618,7 +1665,12 @@ function closeModal(id) {
 }
 
 initI18n();
-setInterval(updateStatus, 3000);
+setInterval(() => {
+    const dashboardTab = document.getElementById('tab-dashboard');
+    if (!document.hidden && dashboardTab && dashboardTab.style.display !== 'none') {
+        updateStatus();
+    }
+}, 5000);
 
 async function loadQuotas() {
     const container = document.getElementById('quota-table-body');
@@ -1638,26 +1690,27 @@ async function loadQuotas() {
             if (q.usage_pct > 80) barColor = '#f59e0b';
             if (q.usage_pct > 95) barColor = '#ef4444';
 
-            container.innerHTML += `
-                <tr>
-                    <td><strong>${q.user}</strong></td>
-                    <td style="width: 300px;">
-                        <div style="display: flex; align-items: center; gap: 10px;">
-                            <div style="flex-grow: 1; background: #eee; height: 8px; border-radius: 4px; overflow: hidden;">
-                                <div style="width: ${Math.min(q.usage_pct, 100)}%; background: ${barColor}; height: 100%; transition: width 0.5s;"></div>
-                            </div>
-                            <span style="font-size: 0.75rem; color: var(--text-secondary); width: 80px;">${q.usage_pct}% (${usedMB.toFixed(1)} MB)</span>
+            const tr = document.createElement('tr');
+            tr.innerHTML = `
+                <td><strong>${escapeHtml(q.user)}</strong></td>
+                <td style="width: 300px;">
+                    <div style="display: flex; align-items: center; gap: 10px;">
+                        <div style="flex-grow: 1; background: #eee; height: 8px; border-radius: 4px; overflow: hidden;">
+                            <div style="width: ${Math.min(q.usage_pct, 100)}%; background: ${barColor}; height: 100%; transition: width 0.5s;"></div>
                         </div>
-                    </td>
-                    <td class="mono">${softMB > 0 ? softMB + ' MB' : '-'}</td>
-                    <td class="mono">${hardMB > 0 ? hardMB + ' MB' : '-'}</td>
-                    <td style="text-align: right;">
-                        <button class="btn-action btn-outline" onclick="editQuota('${q.user}', ${softMB}, ${hardMB})">
-                            <i data-lucide="edit-3" style="width: 14px;"></i>
-                        </button>
-                    </td>
-                </tr>
+                        <span style="font-size: 0.75rem; color: var(--text-secondary); width: 80px;">${escapeHtml(q.usage_pct)}% (${usedMB.toFixed(1)} MB)</span>
+                    </div>
+                </td>
+                <td class="mono">${softMB > 0 ? softMB + ' MB' : '-'}</td>
+                <td class="mono">${hardMB > 0 ? hardMB + ' MB' : '-'}</td>
+                <td style="text-align: right;">
+                    <button class="btn-action btn-outline js-edit-quota">
+                        <i data-lucide="edit-3" style="width: 14px;"></i>
+                    </button>
+                </td>
             `;
+            tr.querySelector('.js-edit-quota').addEventListener('click', () => editQuota(q.user, softMB, hardMB));
+            container.appendChild(tr);
         });
         if (window.lucide) lucide.createIcons();
     } catch (e) { console.error(e); }
@@ -1753,19 +1806,20 @@ function renderOpenFiles(files) {
         tr.innerHTML = `
             <td>
                 <div style="display: flex; flex-direction: column;">
-                    <span style="font-weight: 600; font-size: 0.85rem;">${name === '.' ? path : name}</span>
-                    <span style="font-size: 0.7rem; opacity: 0.6; font-family: 'JetBrains Mono', monospace;">${fullPath}</span>
+                    <span style="font-weight: 600; font-size: 0.85rem;">${escapeHtml(name === '.' ? path : name)}</span>
+                    <span style="font-size: 0.7rem; opacity: 0.6; font-family: 'JetBrains Mono', monospace;">${escapeHtml(fullPath)}</span>
                 </div>
             </td>
-            <td><strong>${user}</strong></td>
-            <td><span class="badge" style="background: #f1f5f9; color: #64748b; font-family: 'JetBrains Mono', monospace;">${pid}</span></td>
-            <td><span class="mono">${access}</span></td>
+            <td><strong>${escapeHtml(user)}</strong></td>
+            <td><span class="badge" style="background: #f1f5f9; color: #64748b; font-family: 'JetBrains Mono', monospace;">${escapeHtml(pid)}</span></td>
+            <td><span class="mono">${escapeHtml(access)}</span></td>
             <td style="text-align: right;">
-                <button class="btn-action btn-outline" style="color: #ef4444;" onclick="unlockFile('${pid}')">
+                <button class="btn-action btn-outline js-unlock-file" style="color: #ef4444;">
                     <i data-lucide="unlock" style="width: 14px;"></i> <span data-i18n="btn_unlock">Разблокировать</span>
                 </button>
             </td>
         `;
+        tr.querySelector('.js-unlock-file').addEventListener('click', () => unlockFile(pid));
         container.appendChild(tr);
     });
 

@@ -6,10 +6,16 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"regexp"
 	"strings"
 	"time"
 
 	"gopkg.in/ini.v1"
+)
+
+var (
+	reValidRealm = regexp.MustCompile(`^[A-Za-z0-9.-]+$`)
+	reValidUser  = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
 )
 
 // getADStatusHandler проверяет статус подключения к домену
@@ -46,6 +52,20 @@ func joinADHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	req.Realm = strings.TrimSpace(req.Realm)
+	req.Admin = strings.TrimSpace(req.Admin)
+	if !reValidRealm.MatchString(req.Realm) || !strings.Contains(req.Realm, ".") {
+		http.Error(w, "Некорректное имя домена (Realm)", http.StatusBadRequest)
+		return
+	}
+	if !reValidUser.MatchString(req.Admin) || strings.HasPrefix(req.Admin, "-") {
+		http.Error(w, "Некорректное имя администратора домена", http.StatusBadRequest)
+		return
+	}
+
+	realmUpper := strings.ToUpper(req.Realm)
+	workgroup := strings.ToUpper(strings.Split(realmUpper, ".")[0])
+
 	path := smbConfPath
 	cfg, err := ini.Load(path)
 	if err != nil {
@@ -55,13 +75,13 @@ func joinADHandler(w http.ResponseWriter, r *http.Request) {
 
 	section := cfg.Section("global")
 	section.Key("security").SetValue("ads")
-	section.Key("realm").SetValue(strings.ToUpper(req.Realm))
-	section.Key("workgroup").SetValue(strings.Split(req.Realm, ".")[0])
+	section.Key("realm").SetValue(realmUpper)
+	section.Key("workgroup").SetValue(workgroup)
 
 	section.Key("idmap config * : backend").SetValue("tdb")
 	section.Key("idmap config * : range").SetValue("3000-7999")
-	section.Key("idmap config " + strings.Split(req.Realm, ".")[0] + " : backend").SetValue("rid")
-	section.Key("idmap config " + strings.Split(req.Realm, ".")[0] + " : range").SetValue("10000-9999999")
+	section.Key("idmap config " + workgroup + " : backend").SetValue("rid")
+	section.Key("idmap config " + workgroup + " : range").SetValue("10000-9999999")
 
 	section.Key("kerberos method").SetValue("secrets and keytab")
 	section.Key("winbind use default domain").SetValue("yes")
@@ -80,24 +100,27 @@ func joinADHandler(w http.ResponseWriter, r *http.Request) {
 	section.Key("store dos attributes").SetValue("yes")
 	section.Key("map read only").SetValue("Permissions")
 
-	workgroup := strings.Split(req.Realm, ".")[0]
-	section.Key("admin users").SetValue("@\"" + workgroup + "\\Администраторы домена\"")
+	section.Key("admin users").SetValue("@\"" + workgroup + "\\Domain Admins\"")
 
 	createConfigBackup()
-	cfg.SaveTo(path)
+	if err := cfg.SaveTo(path); err != nil {
+		http.Error(w, "Failed to save smb.conf", 500)
+		return
+	}
 
-	exec.Command("net", "ads", "workgroup").Run()
-	timeCmd := exec.Command("net", "ads", "time", "set", "-S", req.Realm, "-U", req.Admin+"%"+req.Password)
-	timeCmd.Run()
-
-	kinitCmd := exec.Command("kinit", fmt.Sprintf("%s@%s", req.Admin, strings.ToUpper(req.Realm)))
-	kinitCmd.Stdin = strings.NewReader(req.Password)
+	// Сначала получаем Kerberos-билет (пароль передаётся через stdin, не через аргументы процесса)
+	kinitCmd := exec.Command("kinit", fmt.Sprintf("%s@%s", req.Admin, realmUpper))
+	kinitCmd.Stdin = strings.NewReader(req.Password + "\n")
 	if output, err := kinitCmd.CombinedOutput(); err != nil {
 		http.Error(w, "Kerberos error: "+string(output), 500)
 		return
 	}
 
-	joinCmd := exec.Command("net", "ads", "join", "-U", req.Admin+"%"+req.Password)
+	// Используем полученный Kerberos-билет (-k), чтобы пароль не попадал в /proc/*/cmdline
+	exec.Command("net", "ads", "workgroup").Run()
+	exec.Command("net", "ads", "time", "set", "-k").Run()
+
+	joinCmd := exec.Command("net", "ads", "join", "-k")
 	if output, err := joinCmd.CombinedOutput(); err != nil {
 		http.Error(w, "Join error: "+string(output), 500)
 		return

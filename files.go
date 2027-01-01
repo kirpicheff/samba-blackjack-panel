@@ -18,19 +18,65 @@ type FileItem struct {
 	Mode    string `json:"mode"`
 }
 
+// validateEntryName проверяет, что имя файла или папки безопасно (без разделителей пути и спец-имён)
+func validateEntryName(name string) bool {
+	if name == "" || name == "." || name == ".." {
+		return false
+	}
+	if strings.ContainsAny(name, `/\`) || strings.ContainsRune(name, '\x00') {
+		return false
+	}
+	return true
+}
+
+// resolveForSafeCheck нормализует путь и по возможности разрешает симлинки
+func resolveForSafeCheck(p string) (string, error) {
+	absPath, err := filepath.Abs(filepath.Clean(p))
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(absPath); err == nil {
+		return resolved, nil
+	}
+	// Если сам целевой путь ещё не существует, проверяем родительскую директорию
+	parent := filepath.Dir(absPath)
+	if resolvedParent, err := filepath.EvalSymlinks(parent); err == nil {
+		return filepath.Join(resolvedParent, filepath.Base(absPath)), nil
+	}
+	return absPath, nil
+}
+
+// isShareRootPath проверяет, совпадает ли путь с корнем какой-либо шары
+func isShareRootPath(path string) bool {
+	cleanPath, err := resolveForSafeCheck(path)
+	if err != nil {
+		return false
+	}
+	for _, allowed := range getAllSharePaths() {
+		absAllowed, err := resolveForSafeCheck(allowed)
+		if err != nil {
+			continue
+		}
+		if cleanPath == absAllowed {
+			return true
+		}
+	}
+	return false
+}
+
 // isPathSafe проверяет, находится ли путь внутри одной из разрешенных директорий (шар)
 func isPathSafe(path string) bool {
 	if path == "" {
 		return false
 	}
-	cleanPath, err := filepath.Abs(filepath.Clean(path))
+	cleanPath, err := resolveForSafeCheck(path)
 	if err != nil {
 		return false
 	}
 
 	allowedPaths := getAllSharePaths()
 	for _, allowed := range allowedPaths {
-		absAllowed, err := filepath.Abs(filepath.Clean(allowed))
+		absAllowed, err := resolveForSafeCheck(allowed)
 		if err != nil {
 			continue
 		}
@@ -121,6 +167,10 @@ func createFolderHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validateEntryName(req.Name) {
+		http.Error(w, "Некорректное имя папки", http.StatusBadRequest)
+		return
+	}
 	fullPath := filepath.Join(req.Path, req.Name)
 	if !isPathSafe(fullPath) {
 		http.Error(w, "Доступ запрещен", 403)
@@ -145,10 +195,18 @@ func renameFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validateEntryName(req.OldName) || !validateEntryName(req.NewName) {
+		http.Error(w, "Некорректное имя файла или папки", http.StatusBadRequest)
+		return
+	}
 	oldPath := filepath.Join(req.Path, req.OldName)
 	newPath := filepath.Join(req.Path, req.NewName)
 	if !isPathSafe(oldPath) || !isPathSafe(newPath) {
 		http.Error(w, "Доступ запрещен", 403)
+		return
+	}
+	if isShareRootPath(oldPath) {
+		http.Error(w, "Нельзя переименовать корневую папку ресурса", http.StatusForbidden)
 		return
 	}
 	if err := os.Rename(oldPath, newPath); err != nil {
@@ -169,9 +227,13 @@ func deleteFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !validateEntryName(req.Name) {
+		http.Error(w, "Некорректное имя файла или папки", http.StatusBadRequest)
+		return
+	}
 	fullPath := filepath.Join(req.Path, req.Name)
-	if !isPathSafe(fullPath) {
-		http.Error(w, "Доступ запрещен", 403)
+	if !isPathSafe(fullPath) || isShareRootPath(fullPath) {
+		http.Error(w, "Доступ запрещен: нельзя удалить путь вне ресурса или корень ресурса", 403)
 		return
 	}
 	if err := os.RemoveAll(fullPath); err != nil {
