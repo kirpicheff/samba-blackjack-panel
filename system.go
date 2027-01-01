@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -100,33 +101,38 @@ func saveUserHandler(w http.ResponseWriter, r *http.Request) {
 
 	cmd.Stdin = strings.NewReader(req.Password + "\n" + req.Password + "\n")
 	if output, err := cmd.CombinedOutput(); err != nil {
-		if os.PathSeparator == '\\' {
+		if runtime.GOOS == "windows" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 		http.Error(w, "Ошибка Samba: "+string(output), 500)
 		return
 	}
+	logAdminAction(r, "user.save", "username="+req.Username)
 	w.WriteHeader(http.StatusOK)
 }
 
 func deleteUserHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct{ Username string `json:"username"` }
-	json.NewDecoder(r.Body).Decode(&req)
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
 	cmd := exec.Command("pdbedit", "-x", "-u", req.Username)
 	if output, err := cmd.CombinedOutput(); err != nil {
-		if os.PathSeparator == '\\' {
+		if runtime.GOOS == "windows" {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
 		http.Error(w, "Ошибка: "+string(output), 500)
 		return
 	}
+	logAdminAction(r, "user.delete", "username="+req.Username)
 	w.WriteHeader(http.StatusOK)
 }
 
 func getGroups(w http.ResponseWriter, r *http.Request) {
-	if os.PathSeparator == '\\' {
+	if runtime.GOOS == "windows" {
 		groups := []SambaGroup{
 			{Name: "smb_admins", GID: "2000", Members: []string{"admin"}},
 			{Name: "users", GID: "2001", Members: []string{"user1", "admin"}},
@@ -155,19 +161,37 @@ func getGroups(w http.ResponseWriter, r *http.Request) {
 
 func saveGroupHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct { Name string `json:"name"` }
-	json.NewDecoder(r.Body).Decode(&req)
-	if os.PathSeparator == '\\' { w.WriteHeader(http.StatusOK); return }
-	cmd := exec.Command("groupadd", req.Name)
-	cmd.Run()
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+	if runtime.GOOS == "windows" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if out, err := exec.Command("groupadd", req.Name).CombinedOutput(); err != nil {
+		http.Error(w, "Ошибка создания группы: "+string(out), http.StatusInternalServerError)
+		return
+	}
+	logAdminAction(r, "group.create", "group="+req.Name)
 	w.WriteHeader(http.StatusOK)
 }
 
 func deleteGroupHandler(w http.ResponseWriter, r *http.Request) {
 	var req struct { Name string `json:"name"` }
-	json.NewDecoder(r.Body).Decode(&req)
-	if os.PathSeparator == '\\' { w.WriteHeader(http.StatusOK); return }
-	cmd := exec.Command("groupdel", req.Name)
-	cmd.Run()
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+	if runtime.GOOS == "windows" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	if out, err := exec.Command("groupdel", req.Name).CombinedOutput(); err != nil {
+		http.Error(w, "Ошибка удаления группы: "+string(out), http.StatusInternalServerError)
+		return
+	}
+	logAdminAction(r, "group.delete", "group="+req.Name)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -177,21 +201,30 @@ func toggleGroupMemberHandler(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Action   string `json:"action"`
 	}
-	json.NewDecoder(r.Body).Decode(&req)
-	if os.PathSeparator == '\\' { w.WriteHeader(http.StatusOK); return }
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+	if runtime.GOOS == "windows" {
+		w.WriteHeader(http.StatusOK)
+		return
+	}
 	var cmd *exec.Cmd
 	if req.Action == "add" {
 		cmd = exec.Command("gpasswd", "-a", req.Username, req.Group)
 	} else {
 		cmd = exec.Command("gpasswd", "-d", req.Username, req.Group)
 	}
-	cmd.Run()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		http.Error(w, "Ошибка изменения состава группы: "+string(out), http.StatusInternalServerError)
+		return
+	}
+	logAdminAction(r, "group.member", fmt.Sprintf("group=%s user=%s action=%s", req.Group, req.Username, req.Action))
 	w.WriteHeader(http.StatusOK)
 }
 
 func applyServiceConfig(w http.ResponseWriter, r *http.Request) {
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) { path = devSmbConfPath }
+	path := getSmbConfPath()
 	testCmd := exec.Command("testparm", "-s", path)
 	if output, err := testCmd.CombinedOutput(); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
@@ -199,13 +232,19 @@ func applyServiceConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if runtime.GOOS == "linux" {
-		exec.Command("systemctl", "reload", "smbd").Run()
+		if err := exec.Command("systemctl", "reload", "smbd").Run(); err != nil {
+			log.Printf("Ошибка перезагрузки smbd: %v", err)
+		}
 	}
+	logAdminAction(r, "service.apply", "config="+path)
 	w.WriteHeader(http.StatusOK)
 }
 
 func getServiceStatus(w http.ResponseWriter, r *http.Request) {
-	if os.PathSeparator == '\\' { w.Write([]byte("active")); return }
+	if runtime.GOOS == "windows" {
+		w.Write([]byte("active"))
+		return
+	}
 	cmd := exec.Command("systemctl", "is-active", "smbd")
 	output, _ := cmd.Output()
 	w.Write([]byte(strings.TrimSpace(string(output))))
@@ -229,6 +268,7 @@ func controlServiceHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Ошибка systemctl: "+string(out), http.StatusInternalServerError)
 		return
 	}
+	logAdminAction(r, "service.control", "action="+req.Action)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -243,7 +283,7 @@ func getDiscoveryStatus(w http.ResponseWriter, r *http.Request) {
 	for _, s := range services {
 		active := false
 		installed := true
-		if os.PathSeparator == '/' {
+		if runtime.GOOS != "windows" {
 			cmd := exec.Command("systemctl", "is-active", s)
 			out, _ := cmd.Output()
 			active = strings.TrimSpace(string(out)) == "active"
@@ -278,12 +318,13 @@ func controlDiscoveryHandler(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Ошибка systemctl: "+string(out), http.StatusInternalServerError)
 		return
 	}
+	logAdminAction(r, "discovery.control", "service="+req.Service+" action="+req.Action)
 	w.WriteHeader(http.StatusOK)
 }
 
 func getLogsHandler(w http.ResponseWriter, r *http.Request) {
 	logFile := "/var/log/samba/log.smbd"
-	if os.PathSeparator == '\\' {
+	if runtime.GOOS == "windows" {
 		w.Write([]byte("MOCK LOGS: [2026/04/30 15:30:00] smbd version 4.15.13 started.\n[2026/04/30 15:31:05] Request from 192.168.1.50 accepted.\n"))
 		return
 	}
@@ -300,7 +341,7 @@ func wsLogsHandler(w http.ResponseWriter, r *http.Request) {
 	defer conn.Close()
 
 	logFile := "/var/log/samba/log.smbd"
-	if os.PathSeparator == '\\' {
+	if runtime.GOOS == "windows" {
 		// Mock streaming for Windows
 		for i := 0; i < 10; i++ {
 			msg := fmt.Sprintf("[LIVE MOCK] New log entry %d\n", i)
@@ -335,15 +376,18 @@ func wsLogsHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func getDiskUsageHandler(w http.ResponseWriter, r *http.Request) {
-	if os.PathSeparator == '\\' {
+	if runtime.GOOS == "windows" {
 		usage := []DiskUsage{{Path: "/data", MountPoint: "/dev/sda1", Total: "1.8T", Used: "450G", Free: "1.3T", Percent: 25, Shares: []string{"Обмен"}}}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(usage)
 		return
 	}
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) { path = devSmbConfPath }
-	cfg, _ := ini.Load(path)
+	path := getSmbConfPath()
+	cfg, err := ini.Load(path)
+	if err != nil {
+		http.Error(w, "Не удалось прочитать smb.conf", http.StatusInternalServerError)
+		return
+	}
 	uniquePaths := make(map[string]bool)
 	for _, section := range cfg.Sections() {
 		if p := section.Key("path").String(); p != "" { uniquePaths[p] = true }
@@ -389,7 +433,7 @@ func getDiskUsageHandler(w http.ResponseWriter, r *http.Request) {
 }
 
 func getAuditLogsHandler(w http.ResponseWriter, r *http.Request) {
-	if os.PathSeparator == '\\' {
+	if runtime.GOOS == "windows" {
 		logs := []AuditEntry{{Timestamp: "2026/04/30 13:45:10", User: "admin", Action: "unlink", File: "test.docx"}}
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(logs)
@@ -422,10 +466,7 @@ func clearRecycleBinsHandler(w http.ResponseWriter, r *http.Request) {
 		Cleared int    `json:"cleared"`
 		Error   string `json:"error,omitempty"`
 	}
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = devSmbConfPath
-	}
+	path := getSmbConfPath()
 	cfg, err := ini.Load(path)
 	if err != nil {
 		http.Error(w, "Не удалось прочитать smb.conf", http.StatusInternalServerError)
@@ -581,6 +622,7 @@ func updatePathPermissionsHandler(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	logAdminAction(r, "fs.permissions", fmt.Sprintf("path=%s owner=%s group=%s mode=%s recursive=%v", req.Path, req.Owner, req.Group, req.Mode, req.Recursive))
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -634,5 +676,6 @@ func closeOpenFileHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	logAdminAction(r, "openfile.close", "pid="+pidStr)
 	w.WriteHeader(http.StatusOK)
 }

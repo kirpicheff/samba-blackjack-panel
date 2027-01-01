@@ -3,10 +3,11 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
-	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -20,7 +21,7 @@ var (
 
 // getADStatusHandler проверяет статус подключения к домену
 func getADStatusHandler(w http.ResponseWriter, r *http.Request) {
-	if os.PathSeparator == '\\' {
+	if runtime.GOOS == "windows" {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(ADStatus{Joined: true, Info: "Mock mode (Windows)"})
 		return
@@ -46,7 +47,7 @@ func joinADHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if os.PathSeparator == '\\' {
+	if runtime.GOOS == "windows" {
 		w.WriteHeader(http.StatusOK)
 		w.Write([]byte("Mock: Joined successfully (Windows)"))
 		return
@@ -66,7 +67,7 @@ func joinADHandler(w http.ResponseWriter, r *http.Request) {
 	realmUpper := strings.ToUpper(req.Realm)
 	workgroup := strings.ToUpper(strings.Split(realmUpper, ".")[0])
 
-	path := smbConfPath
+	path := getSmbConfPath()
 	cfg, err := ini.Load(path)
 	if err != nil {
 		http.Error(w, "Failed to load smb.conf", 500)
@@ -126,7 +127,10 @@ func joinADHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	exec.Command("systemctl", "restart", "smbd", "nmbd", "winbind").Run()
+	if err := exec.Command("systemctl", "restart", "smbd", "nmbd", "winbind").Run(); err != nil {
+		log.Printf("Ошибка перезапуска сервисов AD: %v", err)
+	}
+	logAdminAction(r, "ad.join", "realm="+realmUpper)
 
 	w.WriteHeader(http.StatusOK)
 	w.Write([]byte("Successfully joined the domain"))
@@ -139,7 +143,7 @@ func getADHealthHandler(w http.ResponseWriter, r *http.Request) {
 		Checks:     []ADCheckResult{},
 	}
 
-	if os.PathSeparator == '\\' {
+	if runtime.GOOS == "windows" {
 		health.Checks = append(health.Checks,
 			ADCheckResult{"Связь с контроллером", "ok", "DC1.corp.example.com доступен"},
 			ADCheckResult{"Синхронизация времени", "ok", "Разница 0.02с"},

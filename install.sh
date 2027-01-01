@@ -30,10 +30,24 @@ if [ -d "$INSTALL_DIR" ]; then
     # Stop service before building
     systemctl stop samba-blackjack.service || true
     cd "$INSTALL_DIR"
-    
+
+    # Сохраняем пользовательские конфиги и бэкапы перед обновлением
+    TMP_BACKUP="$(mktemp -d)"
+    for f in admins.json automation.json admin_actions.log; do
+        [ -f "$f" ] && cp -a "$f" "$TMP_BACKUP/"
+    done
+    [ -d "backups" ] && cp -a "backups" "$TMP_BACKUP/"
+
     # Reset local changes and pull latest code
     git fetch --all
     git reset --hard origin/main
+
+    # Восстанавливаем пользовательские конфиги и бэкапы
+    for f in admins.json automation.json admin_actions.log; do
+        [ -f "$TMP_BACKUP/$f" ] && cp -a "$TMP_BACKUP/$f" .
+    done
+    [ -d "$TMP_BACKUP/backups" ] && cp -a "$TMP_BACKUP/backups" .
+    rm -rf "$TMP_BACKUP"
 else
     echo "📥 Cloning repository..."
     git clone https://github.com/kirpicheff/samba-blackjack-panel.git "$INSTALL_DIR"

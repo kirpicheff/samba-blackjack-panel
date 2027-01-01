@@ -4,13 +4,13 @@ import (
 	"log"
 	"net"
 	"net/http"
-	"os"
 	"strings"
 	"sync"
 	"time"
 )
 
 func main() {
+	initConfig()
 	loadAdmins()
 
 	http.HandleFunc("/api/login", loginHandler)
@@ -76,11 +76,11 @@ func main() {
 	http.HandleFunc("/api/openfiles", authMiddleware(getOpenFilesHandler))
 	http.HandleFunc("/api/openfiles/close", authMiddleware(closeOpenFileHandler))
 
-	port := ":8888"
+	port := appConfig.Port
 	// Запуск фоновых задач
 	StartSessionCleanup()
 
-	log.Printf("Starting Samba Admin Panel on http://localhost%s", port)
+	log.Printf("Starting Samba Admin Panel on http://localhost%s (data=%s, smb_conf=%s)", port, appConfig.DataDir, getSmbConfPath())
 
 	go backgroundWorker()
 
@@ -126,7 +126,7 @@ var (
 
 func getClientIP(r *http.Request) string {
 	// Заголовки прокси учитываем только при явном TRUST_PROXY=true
-	if strings.EqualFold(os.Getenv("TRUST_PROXY"), "true") {
+	if appConfig.TrustProxy {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			return strings.TrimSpace(strings.Split(xff, ",")[0])
 		}

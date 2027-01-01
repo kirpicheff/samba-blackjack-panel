@@ -6,6 +6,9 @@
 *.dylib
 bin/
 admins.json
+automation.json
+backups/
+admin_actions.log
 shares_automation.json
 config_backups/
 samba-blackjack-panel

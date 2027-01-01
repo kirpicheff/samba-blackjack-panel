@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -18,12 +19,10 @@ const smbConfPath = "/etc/samba/smb.conf"
 const devSmbConfPath = "smb.conf.dev"
 
 func getAllSharePaths() []string {
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = devSmbConfPath
-	}
+	path := getSmbConfPath()
 	cfg, err := ini.Load(path)
 	if err != nil {
+		log.Printf("Ошибка чтения %s: %v", path, err)
 		return nil
 	}
 	var paths []string
@@ -36,10 +35,7 @@ func getAllSharePaths() []string {
 }
 
 func getShares(w http.ResponseWriter, r *http.Request) {
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = devSmbConfPath
-	}
+	path := getSmbConfPath()
 
 	cfg, err := ini.Load(path)
 	if err != nil {
@@ -80,10 +76,7 @@ func saveShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = devSmbConfPath
-	}
+	path := getSmbConfPath()
 
 	cfg, err := ini.Load(path)
 	if err != nil {
@@ -167,6 +160,7 @@ func saveShare(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Ошибка сохранения smb.conf: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	logAdminAction(r, "share.save", "name="+share.Name+" path="+share.Path)
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -177,10 +171,7 @@ func deleteShare(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = devSmbConfPath
-	}
+	path := getSmbConfPath()
 
 	cfg, err := ini.Load(path)
 	if err != nil {
@@ -193,14 +184,12 @@ func deleteShare(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Ошибка сохранения smb.conf: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	logAdminAction(r, "share.delete", "name="+req.Name)
 	w.WriteHeader(http.StatusOK)
 }
 
 func getGlobalConfig(w http.ResponseWriter, r *http.Request) {
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = devSmbConfPath
-	}
+	path := getSmbConfPath()
 
 	cfg, err := ini.Load(path)
 	if err != nil {
@@ -223,10 +212,7 @@ func saveGlobalConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = devSmbConfPath
-	}
+	path := getSmbConfPath()
 
 	cfg, err := ini.Load(path)
 	if err != nil {
@@ -247,6 +233,7 @@ func saveGlobalConfig(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Ошибка сохранения smb.conf: "+err.Error(), http.StatusBadRequest)
 		return
 	}
+	logAdminAction(r, "global.save", fmt.Sprintf("keys=%d", len(config.Params)))
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -300,30 +287,61 @@ func validateAndSaveSmbConf(cfg *ini.File, targetPath string) error {
 }
 
 func createConfigBackup() {
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = devSmbConfPath
+	path := getSmbConfPath()
+
+	backupDir := appConfig.BackupsDir
+	if backupDir == "" {
+		backupDir = "backups"
+	}
+	if err := os.MkdirAll(backupDir, 0750); err != nil {
+		log.Printf("Ошибка создания папки бэкапов %s: %v", backupDir, err)
+		return
 	}
 
-	backupDir := "backups"
-	os.MkdirAll(backupDir, 0755)
+	input, err := os.ReadFile(path)
+	if err != nil {
+		log.Printf("Ошибка чтения %s для бэкапа: %v", path, err)
+		return
+	}
 
-	timestamp := time.Now().Format("20060102_150405")
-	backupPath := fmt.Sprintf("%s/smb.conf.%s", backupDir, timestamp)
+	// Формат с миллисекундами + числовой суффикс при коллизии
+	timestamp := time.Now().Format("20060102_150405.000")
+	backupPath := filepath.Join(backupDir, "smb.conf."+timestamp)
+	for i := 1; ; i++ {
+		if _, err := os.Stat(backupPath); os.IsNotExist(err) {
+			break
+		}
+		backupPath = filepath.Join(backupDir, fmt.Sprintf("smb.conf.%s_%d", timestamp, i))
+	}
 
-	input, _ := os.ReadFile(path)
-	os.WriteFile(backupPath, input, 0644)
+	if err := os.WriteFile(backupPath, input, 0600); err != nil {
+		log.Printf("Ошибка записи бэкапа %s: %v", backupPath, err)
+		return
+	}
 
-	files, _ := os.ReadDir(backupDir)
-	if len(files) > 10 {
-		var oldest os.DirEntry
-		for _, f := range files {
-			if oldest == nil || f.Name() < oldest.Name() {
-				oldest = f
+	// Ротация: учитываем только файлы с префиксом smb.conf.
+	files, err := os.ReadDir(backupDir)
+	if err != nil {
+		log.Printf("Ошибка чтения папки бэкапов %s: %v", backupDir, err)
+		return
+	}
+	var backups []os.DirEntry
+	for _, f := range files {
+		if !f.IsDir() && strings.HasPrefix(f.Name(), "smb.conf.") {
+			backups = append(backups, f)
+		}
+	}
+	for len(backups) > 10 {
+		oldestIdx := 0
+		for i := 1; i < len(backups); i++ {
+			if backups[i].Name() < backups[oldestIdx].Name() {
+				oldestIdx = i
 			}
 		}
-		if oldest != nil {
-			os.Remove(backupDir + "/" + oldest.Name())
+		oldPath := filepath.Join(backupDir, backups[oldestIdx].Name())
+		if err := os.Remove(oldPath); err != nil {
+			log.Printf("Ошибка удаления старого бэкапа %s: %v", oldPath, err)
 		}
+		backups = append(backups[:oldestIdx], backups[oldestIdx+1:]...)
 	}
 }

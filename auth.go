@@ -48,13 +48,21 @@ func loadAdmins() {
 		log.Println("Ошибка чтения admins.json:", err)
 		return
 	}
-	json.Unmarshal(data, &admins)
+	if err := json.Unmarshal(data, &admins); err != nil {
+		log.Printf("Ошибка разбора %s: %v", adminsPath, err)
+	}
 }
 
 // saveAdminsNoLock сохраняет админов без блокировки (вызывать внутри блокировки)
 func saveAdminsNoLock() {
-	data, _ := json.MarshalIndent(admins, "", "  ")
-	os.WriteFile(adminsPath, data, 0600)
+	data, err := json.MarshalIndent(admins, "", "  ")
+	if err != nil {
+		log.Printf("Ошибка сериализации %s: %v", adminsPath, err)
+		return
+	}
+	if err := os.WriteFile(adminsPath, data, 0600); err != nil {
+		log.Printf("Ошибка записи %s: %v", adminsPath, err)
+	}
 }
 
 func saveAdmins() {
@@ -267,6 +275,7 @@ func changePasswordHandler(w http.ResponseWriter, r *http.Request) {
 			newHash, _ := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
 			admins[i].Hash = string(newHash)
 			saveAdminsNoLock()
+			logAdminAction(r, "admin.password_change", "username="+currentUser)
 			w.WriteHeader(http.StatusOK)
 			return
 		}
@@ -316,6 +325,7 @@ func createAdminHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	admins = append(admins, newUser)
 	saveAdminsNoLock()
+	logAdminAction(r, "admin.create", "username="+newUser.Username+" role="+newUser.Role)
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -344,6 +354,7 @@ func deleteAdminHandler(w http.ResponseWriter, r *http.Request) {
 	}
 	admins = newAdmins
 	saveAdminsNoLock()
+	logAdminAction(r, "admin.delete", "username="+username)
 	w.WriteHeader(http.StatusOK)
 }
 

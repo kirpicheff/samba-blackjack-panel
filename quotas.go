@@ -106,6 +106,7 @@ func updateQuotaHandler(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	logAdminAction(r, "quota.update", fmt.Sprintf("user=%s soft=%dMB hard=%dMB", req.User, req.SoftLimit, req.HardLimit))
 	w.WriteHeader(http.StatusOK)
 }
 

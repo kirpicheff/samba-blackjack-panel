@@ -24,7 +24,10 @@ func loadAutomationSettings() AutomationSettings {
 	if err != nil {
 		return AutomationSettings{RecycleDays: 14, SnapshotInterval: "none", SnapshotKeep: 10}
 	}
-	json.Unmarshal(data, &s)
+	if err := json.Unmarshal(data, &s); err != nil {
+		log.Printf("Ошибка разбора %s: %v", automationFile, err)
+		return AutomationSettings{RecycleDays: 14, SnapshotInterval: "none", SnapshotKeep: 10}
+	}
 	return s
 }
 
@@ -36,9 +39,21 @@ func getAutomationHandler(w http.ResponseWriter, r *http.Request) {
 
 func saveAutomationHandler(w http.ResponseWriter, r *http.Request) {
 	var s AutomationSettings
-	json.NewDecoder(r.Body).Decode(&s)
-	data, _ := json.MarshalIndent(s, "", "  ")
-	os.WriteFile(automationFile, data, 0644)
+	if err := json.NewDecoder(r.Body).Decode(&s); err != nil {
+		http.Error(w, "Bad request", http.StatusBadRequest)
+		return
+	}
+	data, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		http.Error(w, "Ошибка сериализации настроек", http.StatusInternalServerError)
+		return
+	}
+	if err := os.WriteFile(automationFile, data, 0644); err != nil {
+		log.Printf("Ошибка записи %s: %v", automationFile, err)
+		http.Error(w, "Ошибка сохранения настроек", http.StatusInternalServerError)
+		return
+	}
+	logAdminAction(r, "automation.save", fmt.Sprintf("recycle_days=%d interval=%s keep=%d", s.RecycleDays, s.SnapshotInterval, s.SnapshotKeep))
 	w.WriteHeader(http.StatusOK)
 }
 
@@ -100,11 +115,12 @@ func shouldCreateSnapshot(snapDir string, interval string) bool {
 }
 
 func performSnapshots(settings AutomationSettings) {
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = devSmbConfPath
+	path := getSmbConfPath()
+	cfg, err := ini.Load(path)
+	if err != nil {
+		log.Printf("Ошибка чтения %s при создании снимков: %v", path, err)
+		return
 	}
-	cfg, _ := ini.Load(path)
 
 	for _, section := range cfg.Sections() {
 		vfs := section.Key("vfs objects").String()
@@ -171,11 +187,12 @@ func performRecycleCleanup(days int) {
 	if runtime.GOOS != "linux" {
 		return
 	}
-	path := smbConfPath
-	if _, err := os.Stat(path); os.IsNotExist(err) {
-		path = devSmbConfPath
+	path := getSmbConfPath()
+	cfg, err := ini.Load(path)
+	if err != nil {
+		log.Printf("Ошибка чтения %s при очистке корзин: %v", path, err)
+		return
 	}
-	cfg, _ := ini.Load(path)
 
 	for _, section := range cfg.Sections() {
 		vfs := section.Key("vfs objects").String()
@@ -196,9 +213,13 @@ func performRecycleCleanup(days int) {
 		fullPath := filepath.Join(sharePath, repoBase)
 
 		// Удаляем файлы старше N дней
-		exec.Command("find", fullPath, "-type", "f", "-mtime", fmt.Sprintf("+%d", days), "-delete").Run()
+		if out, err := exec.Command("find", fullPath, "-type", "f", "-mtime", fmt.Sprintf("+%d", days), "-delete").CombinedOutput(); err != nil {
+			log.Printf("Ошибка очистки файлов в корзине %s: %v (%s)", fullPath, err, strings.TrimSpace(string(out)))
+		}
 		// Удаляем пустые папки
-		exec.Command("find", fullPath, "-type", "d", "-empty", "-delete").Run()
+		if out, err := exec.Command("find", fullPath, "-type", "d", "-empty", "-delete").CombinedOutput(); err != nil {
+			log.Printf("Ошибка очистки пустых папок в корзине %s: %v (%s)", fullPath, err, strings.TrimSpace(string(out)))
+		}
 	}
 }
 
