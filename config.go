@@ -21,6 +21,7 @@ type AppConfig struct {
 	AutomationPath string
 	BackupsDir     string
 	AdminLogPath   string
+	SetupStatePath string
 	TrustProxy     bool
 }
 
@@ -62,6 +63,7 @@ func initConfig() {
 		AutomationPath: filepath.Join(dataDir, "automation.json"),
 		BackupsDir:     filepath.Join(dataDir, "backups"),
 		AdminLogPath:   filepath.Join(dataDir, "admin_actions.log"),
+		SetupStatePath: filepath.Join(dataDir, "setup.json"),
 		TrustProxy:     strings.EqualFold(os.Getenv("TRUST_PROXY"), "true"),
 	}
 

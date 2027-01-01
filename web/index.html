@@ -56,7 +56,10 @@
                 <i data-lucide="unlock"></i> Открытые файлы
             </div>
             
-            <div class="nav-item" onclick="logout()" style="margin-top: auto; color: #ef4444; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 1.5rem; margin-bottom: 1rem;" data-i18n="nav_logout">
+            <div class="nav-item" onclick="openSetupWizard(true)" style="margin-top: auto; border-top: 1px solid rgba(255,255,255,0.1); padding-top: 1.5rem;">
+                <i data-lucide="wand-2"></i> <span data-i18n="nav_setup_wizard">Мастер настройки</span>
+            </div>
+            <div class="nav-item" onclick="logout()" style="color: #ef4444; margin-bottom: 1rem;" data-i18n="nav_logout">
                 <i data-lucide="log-out"></i> Выход
             </div>
 
@@ -978,11 +981,150 @@
         </div>
     </div>
 
+    <!-- Модальное окно: Мастер первоначальной настройки -->
+    <div id="setup-wizard-modal" class="modal" style="display:none;">
+        <div class="modal-content" style="max-width: 640px;">
+            <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:1.25rem;">
+                <div>
+                    <h2 style="margin:0; font-size:1.2rem;" data-i18n="wizard_title">Мастер первоначальной настройки</h2>
+                    <p style="margin:4px 0 0; font-size:0.8rem; color:var(--text-secondary);" data-i18n="wizard_subtitle">Быстрая настройка Samba-сервера и первой общей папки</p>
+                </div>
+                <button type="button" class="btn-action btn-outline" style="font-size:0.75rem; padding:4px 10px;" onclick="skipSetupWizard()" data-i18n="wizard_skip">Пропустить</button>
+            </div>
+
+            <div style="display:flex; gap:8px; margin-bottom:1.5rem;">
+                <span id="wizard-dot-1" class="badge" style="flex:1; justify-content:center; padding:6px;" data-i18n="wizard_step_1">1. Вход</span>
+                <span id="wizard-dot-2" class="badge" style="flex:1; justify-content:center; padding:6px;" data-i18n="wizard_step_2">2. Сеть</span>
+                <span id="wizard-dot-3" class="badge" style="flex:1; justify-content:center; padding:6px;" data-i18n="wizard_step_3">3. Шара</span>
+                <span id="wizard-dot-4" class="badge" style="flex:1; justify-content:center; padding:6px;" data-i18n="wizard_step_4">4. Готово</span>
+            </div>
+
+            <!-- Шаг 1: Пароль администратора -->
+            <div id="wizard-step-1">
+                <div id="wizard-default-pass-hint" style="display:none; margin-bottom:1rem; padding:0.75rem 1rem; border-radius:12px; background:rgba(245,158,11,0.1); color:#b45309; font-size:0.82rem;" data-i18n="wizard_default_pass_hint">
+                    Сейчас используется стандартный пароль admin. Рекомендуется задать новый пароль.
+                </div>
+                <div class="form-group">
+                    <label data-i18n="wizard_new_pass_label">Новый пароль администратора панели (необязательно)</label>
+                    <input type="password" id="wizard-admin-pass" data-i18n-placeholder="wizard_new_pass_placeholder" placeholder="Минимум 6 символов">
+                </div>
+                <div class="form-group">
+                    <label data-i18n="wizard_confirm_pass_label">Повторите пароль</label>
+                    <input type="password" id="wizard-admin-pass-confirm" data-i18n-placeholder="wizard_confirm_pass_placeholder" placeholder="Повторите новый пароль">
+                </div>
+            </div>
+
+            <!-- Шаг 2: Сеть и обнаружение -->
+            <div id="wizard-step-2" style="display:none;">
+                <div style="display:grid; grid-template-columns:1fr 1fr; gap:1rem;">
+                    <div class="form-group">
+                        <label data-i18n="wizard_workgroup_label">Рабочая группа (Workgroup)</label>
+                        <input type="text" id="wizard-workgroup" value="WORKGROUP">
+                    </div>
+                    <div class="form-group">
+                        <label data-i18n="wizard_netbios_label">Имя сервера (NetBIOS)</label>
+                        <input type="text" id="wizard-netbios" placeholder="SAMBA-SERVER">
+                    </div>
+                </div>
+                <div style="display:flex; flex-direction:column; gap:10px; margin-top:0.5rem;">
+                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.88rem;">
+                        <input type="checkbox" id="wizard-wsdd" checked>
+                        <span data-i18n="wizard_enable_wsdd">Включить WSDD2 (видимость в «Сеть» Windows 10/11)</span>
+                    </label>
+                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.88rem;">
+                        <input type="checkbox" id="wizard-avahi" checked>
+                        <span data-i18n="wizard_enable_avahi">Включить Avahi (видимость в Finder macOS и Linux)</span>
+                    </label>
+                </div>
+            </div>
+
+            <!-- Шаг 3: Первая шара по пресету -->
+            <div id="wizard-step-3" style="display:none;">
+                <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.9rem; font-weight:600; margin-bottom:1rem;">
+                    <input type="checkbox" id="wizard-create-share" checked onchange="onWizardPresetChange()">
+                    <span data-i18n="wizard_create_share">Создать первую общую папку</span>
+                </label>
+
+                <div id="wizard-share-fields">
+                    <div class="form-group">
+                        <label data-i18n="wizard_preset_label">Тип шары (пресет)</label>
+                        <select id="wizard-preset" onchange="onWizardPresetChange()">
+                            <option value="guest" data-i18n="wizard_preset_guest">Гостевой обменник (без пароля, чтение и запись)</option>
+                            <option value="private" data-i18n="wizard_preset_private">Закрытая шара (доступ по паролю)</option>
+                            <option value="readonly" data-i18n="wizard_preset_readonly">Архив (только чтение)</option>
+                        </select>
+                    </div>
+
+                    <div id="wizard-guest-warning" style="margin-bottom:1rem; padding:0.65rem 0.9rem; border-radius:10px; background:rgba(59,130,246,0.08); color:var(--accent-blue); font-size:0.8rem;" data-i18n="wizard_guest_hint">
+                        Для гостевого доступа в [global] будет автоматически добавлено map to guest = Bad User, а для папки выставлены права записи для nobody.
+                    </div>
+
+                    <div style="display:grid; grid-template-columns:1fr 1fr; gap:1rem;">
+                        <div class="form-group">
+                            <label data-i18n="wizard_share_name_label">Имя шары</label>
+                            <input type="text" id="wizard-share-name" value="Public" placeholder="Public">
+                        </div>
+                        <div class="form-group">
+                            <label data-i18n="wizard_share_path_label">Путь на сервере</label>
+                            <input type="text" id="wizard-share-path" value="/srv/samba/public" placeholder="/srv/samba/public">
+                        </div>
+                    </div>
+
+                    <div class="form-group">
+                        <label data-i18n="wizard_share_comment_label">Комментарий (необязательно)</label>
+                        <input type="text" id="wizard-share-comment" data-i18n-placeholder="wizard_share_comment_placeholder" placeholder="Общая папка для обмена файлами">
+                    </div>
+
+                    <div id="wizard-private-user-fields" style="display:none; grid-template-columns:1fr 1fr; gap:1rem;">
+                        <div class="form-group">
+                            <label data-i18n="wizard_samba_user_label">Новый пользователь Samba</label>
+                            <input type="text" id="wizard-samba-user" placeholder="user1">
+                        </div>
+                        <div class="form-group">
+                            <label data-i18n="wizard_samba_pass_label">Пароль пользователя Samba</label>
+                            <input type="password" id="wizard-samba-pass" data-i18n-placeholder="wizard_new_pass_placeholder" placeholder="Минимум 6 символов">
+                        </div>
+                    </div>
+
+                    <div id="wizard-ro-guest-field" style="display:none; margin-bottom:0.75rem;">
+                        <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.85rem;">
+                            <input type="checkbox" id="wizard-ro-guest" checked>
+                            <span data-i18n="wizard_ro_guest_label">Разрешить гостевое чтение без пароля</span>
+                        </label>
+                    </div>
+
+                    <label style="display:flex; align-items:center; gap:8px; cursor:pointer; font-size:0.85rem;">
+                        <input type="checkbox" id="wizard-recycle" checked>
+                        <span data-i18n="wizard_recycle_label">Включить сетевую корзину (recycle)</span>
+                    </label>
+                </div>
+            </div>
+
+            <!-- Шаг 4: Сводка и результат -->
+            <div id="wizard-step-4" style="display:none;">
+                <div id="wizard-summary-box" style="padding:1rem; border-radius:12px; background:rgba(15,23,42,0.03); border:1px solid var(--border-color);"></div>
+                <div id="wizard-result-box" style="display:none;"></div>
+            </div>
+
+            <div id="wizard-footer" style="display:flex; justify-content:space-between; align-items:center; margin-top:1.5rem; padding-top:1rem; border-top:1px solid var(--border-color);">
+                <button type="button" id="wizard-prev-btn" class="btn-action btn-outline" onclick="wizardPrevStep()" data-i18n="wizard_btn_prev">Назад</button>
+                <div style="display:flex; gap:8px;">
+                    <button type="button" id="wizard-next-btn" class="btn-action btn-primary" onclick="wizardNextStep()" data-i18n="wizard_btn_next">Далее</button>
+                    <button type="button" id="wizard-apply-btn" class="btn-action btn-success" style="display:none;" onclick="submitSetupWizard()" data-i18n="wizard_btn_apply">Применить и запустить</button>
+                </div>
+            </div>
+            <div style="display:flex; justify-content:flex-end; margin-top:1rem;">
+                <button type="button" id="wizard-done-btn" class="btn-action btn-primary" style="display:none;" onclick="closeSetupWizard()" data-i18n="wizard_btn_done">Готово</button>
+            </div>
+        </div>
+    </div>
+
     <script src="js/utils.js"></script>
     <script src="js/shares.js"></script>
     <script src="js/users.js"></script>
     <script src="js/ad.js"></script>
     <script src="js/files.js"></script>
+    <script src="js/setup.js"></script>
     <script src="app.js"></script>
     <script>
         // Инициализация иконок Lucide

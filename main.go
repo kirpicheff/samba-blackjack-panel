@@ -76,6 +76,11 @@ func main() {
 	http.HandleFunc("/api/openfiles", authMiddleware(getOpenFilesHandler))
 	http.HandleFunc("/api/openfiles/close", authMiddleware(closeOpenFileHandler))
 
+	// Мастер первоначальной настройки
+	http.HandleFunc("/api/setup/status", authMiddleware(getSetupStatusHandler))
+	http.HandleFunc("/api/setup/skip", authMiddleware(skipSetupHandler))
+	http.HandleFunc("/api/setup/complete", authMiddleware(completeSetupHandler))
+
 	port := appConfig.Port
 	// Запуск фоновых задач
 	StartSessionCleanup()
